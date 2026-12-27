@@ -15,14 +15,14 @@
   "dependencies": {
     "@reviewer/ai": "workspace:*",
     "@reviewer/db": "workspace:*",
-    "@trpc/server": "^11.18.0",
-    "drizzle-orm": "^0.45.1",
-    "trpc-to-openapi": "^3.3.0",
-    "zod": "^4.1.12"
+    "@trpc/server": "^11.37.2",
+    "drizzle-orm": "^0.45.4",
+    "trpc-to-openapi": "^3.8.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^24.10.0",
-    "typescript": "^5.9.3",
-    "vitest": "^4.0.0"
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }
