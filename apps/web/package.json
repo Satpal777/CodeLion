@@ -22,9 +22,9 @@
     "drizzle-orm": "^0.45.1",
     "inngest": "^4.0.0",
     "lucide-react": "^0.468.0",
-    "next": "16.4.5",
-    "react": "19.2.0",
-    "react-dom": "19.2.0",
+    "next": "16.5.3",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "tailwind-merge": "^3.3.1",
     "trpc-to-openapi": "^3.3.0",
     "zod": "^4.1.12"
