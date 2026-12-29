@@ -1,0 +1,143 @@
+name: Dependabot merge policy
+
+on:
+  workflow_run:
+    workflows: ["Dependency checks"]
+    types: [completed]
+    branches: ['dependabot/**']
+  workflow_dispatch:
+
+# Run from the default branch. Never check out or execute the proposed update here.
+permissions:
+  actions: read
+  checks: read
+  statuses: read
+  pull-requests: write
+  contents: write
+
+jobs:
+  policy:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Validate update, squash exact commit and verify deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LOCK: bun.lock
+          PROJECT: code-lion-web
+          DOMAIN: codelion.satpal.cloud
+        run: |
+          node --input-type=module <<'POLICY'
+          // No checkout, artifacts, package installs or PR code in this job.
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {setTimeout as sleep} from 'node:timers/promises';
+          const env = process.env;
+          const event = JSON.parse(readFileSync(env.GITHUB_EVENT_PATH));
+          const repo = env.GITHUB_REPOSITORY;
+          const lock = env.LOCK;
+          function eligible(before, after, paths) {
+            assert.deepEqual(paths.sort(), [lock, 'package.json'].sort(), 'Require a manifest and its lockfile only');
+            const expected = structuredClone(before);
+            let changes = 0;
+            for (const section of ['dependencies','devDependencies']) {
+              for (const [name, old] of Object.entries(before[section] || {})) {
+                const next = after[section]?.[name];
+                if (next === old) continue;
+                const stable = /^([~^]?)(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+                const a = stable.exec(old), b = stable.exec(next);
+                assert(a && b && a[1] === b[1] && a[2] === b[2], 'Manual review for major or nonstandard versions');
+                assert(+b[3] > +a[3] || (a[3] === b[3] && +b[4] > +a[4]), 'No downgrade');
+                expected[section][name] = next;
+                changes++;
+              }
+            }
+            assert(changes > 0, 'No direct updates');
+            assert.deepEqual(after, expected, 'Unexpected manifest edits');
+          }
+          if (!event.workflow_run) {
+            const pkg = v => ({dependencies:{lib:v}});
+            const files = [lock,'package.json'];
+            for (const v of ['^1.2.4','^1.3.0']) eligible(pkg('^1.2.3'),pkg(v),files);
+            for (const v of ['^2.0.0','^1.2.2','git:x','^1.4.0-rc','1.3.0'])
+              assert.throws(()=>eligible(pkg('^1.2.3'),pkg(v),files));
+            assert.throws(()=>eligible(pkg('1.0.0'),pkg('1.0.1'),[...files,'index.js']));
+            assert.throws(()=>eligible(pkg('1.0.0'),{...pkg('1.0.1'),scripts:{install:'x'}},files));
+            console.log('Policy tests passed');
+            process.exit(0);
+          }
+          const run = event.workflow_run;
+          const sha = run.head_sha;
+          const base = event.repository.default_branch;
+          const bot = 'dependabot[bot]';
+          assert(run.event === 'pull_request' && run.conclusion === 'success');
+          assert(run.head_repository.full_name === repo && run.head_branch.startsWith('dependabot/'));
+          assert(run.pull_requests.length === 1);
+          const number = run.pull_requests[0].number;
+          const prPath = '/pulls/' + number;
+          async function api(path, body) {
+            const res = await fetch('https://api.github.com/repos/' + repo + path, {
+              method: body ? 'PUT' : 'GET', redirect:'error',
+              headers: {Authorization:'Bearer '+env.GH_TOKEN, 'Content-Type':'application/json'},
+              body: body && JSON.stringify(body), signal:AbortSignal.timeout(15000)
+            });
+            if (!res.ok) throw Error(path + ' returned ' + res.status + ' — review on GitHub');
+            return res.json();
+          }
+          async function verify() {
+            const p = await api(prPath);
+            assert(p.user.login === bot && p.user.type === 'Bot' && p.head.repo.full_name === repo);
+            assert(p.head.sha === sha && p.head.ref === run.head_branch && p.base.ref === base);
+            assert(p.state === 'open' && !p.draft && p.commits === 1 && p.changed_files === 2);
+            assert(!p.labels.some(l=>/hold|manual|do.not.merge/i.test(l.name)));
+            const commit = await api('/commits/'+sha);
+            assert(commit.author?.login === bot && commit.commit.verification.verified);
+            assert(commit.parents.length === 1 && commit.parents[0].sha === p.base.sha, 'Rebase required');
+            return p;
+          }
+          const p = await verify();
+          const files = await api(prPath+'/files');
+          assert(files.every(f=>f.status === 'modified'));
+          async function manifest(ref) {
+            const f = await api('/contents/package.json?ref='+ref);
+            return JSON.parse(Buffer.from(f.content,'base64').toString());
+          }
+          eligible(await manifest(p.base.sha),await manifest(sha),files.map(f=>f.filename));
+          const jobs = await api('/actions/runs/'+run.id+'/jobs?per_page=100');
+          for (const name of ['CodeQL','Audit, build and smoke tests'])
+            assert(jobs.jobs.some(j=>j.name === name && j.conclusion === 'success'), 'Missing '+name);
+          async function ready() {
+            const status = await api('/commits/'+sha+'/status?per_page=100');
+            const checks = await api('/commits/'+sha+'/check-runs?per_page=100');
+            const reviews = await api(prPath+'/reviews?per_page=100');
+            assert(reviews.length < 100 && !reviews.some(r=>r.state === 'CHANGES_REQUESTED'));
+            assert(status.total_count <= 100 && checks.total_count <= 100);
+            const preview = status.statuses.some(s=>/^Vercel( – .+)?$/.test(s.context) &&
+              s.creator?.login === 'vercel[bot]' && s.state === 'success' &&
+              s.target_url?.startsWith('https://vercel.com/satpalsinh777-gmailcoms-projects/'+env.PROJECT+'/'));
+            return preview && status.state === 'success' && checks.check_runs.length > 0 &&
+              checks.check_runs.every(c=>c.conclusion === 'success');
+          }
+          for (let i=0; !await ready(); i++) {
+            assert(i < 20,'Missing green checks or Vercel preview');
+            await sleep(15000);
+          }
+          assert((await verify()).mergeable_state === 'clean', 'Branch rules or checks pending');
+          const result = await api(prPath+'/merge',{sha,merge_method:'squash'});
+          assert(result.merged);
+          console.log('Merged',result.sha);
+          for (let i=0; i<30; i++) {
+            await sleep(20000);
+            const statuses = await api('/commits/'+result.sha+'/status');
+            if (statuses.statuses.some(s=>s.creator?.login === 'vercel[bot]' &&
+                s.state === 'success' && s.target_url?.includes('/'+env.PROJECT+'/'))) {
+              const url = 'https://'+env.DOMAIN+'/';
+              const response = await fetch(url,{signal:AbortSignal.timeout(20000)});
+              assert(response.ok,'Production HTTP '+response.status);
+              console.log('Production responded',response.status);
+              process.exit(0);
+            }
+          }
+          throw Error('Merged but production deployment not confirmed');
+          POLICY
