@@ -40,7 +40,7 @@ jobs:
           function eligible(before, after, paths) {
             assert.deepEqual(paths.sort(), [lock, 'package.json'].sort(), 'Require a manifest and its lockfile only');
             const expected = structuredClone(before);
-            let changes = 0;
+            const changes = [];
             for (const section of ['dependencies','devDependencies']) {
               for (const [name, old] of Object.entries(before[section] || {})) {
                 const next = after[section]?.[name];
@@ -50,11 +50,13 @@ jobs:
                 assert(a && b && a[1] === b[1] && a[2] === b[2], 'Manual review for major or nonstandard versions');
                 assert(+b[3] > +a[3] || (a[3] === b[3] && +b[4] > +a[4]), 'No downgrade');
                 expected[section][name] = next;
-                changes++;
+                assert(/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(name));
+                changes.push('| `'+name+'` | `'+old+'` → `'+next+'` | '+(a[3] === b[3] ? 'Patch' : 'Minor')+' |');
               }
             }
-            assert(changes > 0, 'No direct updates');
+            assert(changes.length > 0, 'No direct updates');
             assert.deepEqual(after, expected, 'Unexpected manifest edits');
+            return changes;
           }
           if (!event.workflow_run) {
             const pkg = v => ({dependencies:{lib:v}});
@@ -76,9 +78,9 @@ jobs:
           assert(run.pull_requests.length === 1);
           const number = run.pull_requests[0].number;
           const prPath = '/pulls/' + number;
-          async function api(path, body) {
+          async function api(path, body, method = 'PUT') {
             const res = await fetch('https://api.github.com/repos/' + repo + path, {
-              method: body ? 'PUT' : 'GET', redirect:'error',
+              method: body ? method : 'GET', redirect:'error',
               headers: {Authorization:'Bearer '+env.GH_TOKEN, 'Content-Type':'application/json'},
               body: body && JSON.stringify(body), signal:AbortSignal.timeout(15000)
             });
@@ -103,7 +105,7 @@ jobs:
             const f = await api('/contents/package.json?ref='+ref);
             return JSON.parse(Buffer.from(f.content,'base64').toString());
           }
-          eligible(await manifest(p.base.sha),await manifest(sha),files.map(f=>f.filename));
+          const updates = eligible(await manifest(p.base.sha),await manifest(sha),files.map(f=>f.filename));
           const jobs = await api('/actions/runs/'+run.id+'/jobs?per_page=100');
           for (const name of ['CodeQL','Audit, build and smoke tests'])
             assert(jobs.jobs.some(j=>j.name === name && j.conclusion === 'success'), 'Missing '+name);
@@ -127,6 +129,22 @@ jobs:
           const result = await api(prPath+'/merge',{sha,merge_method:'squash'});
           assert(result.merged);
           console.log('Merged',result.sha);
+          const link = 'https://github.com/' + repo;
+          const details = [
+            '🎉 **@Satpal777, all required checks passed!** Dependabot’s update for **'+repo.split('/')[1]+'** is merged into `'+base+'`.',
+            '',
+            '| Package | Version change | Update |',
+            '| --- | --- | --- |',
+            ...updates,
+            '',
+            '✅ CodeQL and the dependency audit passed. The project checks, smoke tests and Vercel preview passed too.',
+            '',
+            '[View checks](' + link + '/actions/runs/' + run.id + ') · [Commit '+result.sha.slice(0,7)+'](' + link + '/commit/' + result.sha + ') · [Deployment check](' + link + '/actions/runs/' + env.GITHUB_RUN_ID + ')',
+            ''
+          ].join('\n');
+          const note = await api('/issues/'+number+'/comments',{body:details+'\n⏳ Checking production now…'},'POST');
+          const update = text => api('/issues/comments/'+note.id,{body:details+'\n'+text},'PATCH');
+          try {
           for (let i=0; i<30; i++) {
             await sleep(20000);
             const statuses = await api('/commits/'+result.sha+'/status');
@@ -136,8 +154,13 @@ jobs:
               const response = await fetch(url,{signal:AbortSignal.timeout(20000)});
               assert(response.ok,'Production HTTP '+response.status);
               console.log('Production responded',response.status);
+              await update('🚀 **Live on Vercel!** [Open the site]('+url+') · Homepage returned HTTP '+response.status+'. Enjoy the update! 🙌');
               process.exit(0);
             }
           }
           throw Error('Merged but production deployment not confirmed');
+          } catch (error) {
+            await update('⚠️ **Merged, but production could not be verified.** Please check the deployment run above.');
+            throw error;
+          }
           POLICY
