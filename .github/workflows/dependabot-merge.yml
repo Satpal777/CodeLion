@@ -26,7 +26,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           LOCK: bun.lock
           PROJECT: code-lion-web
-          DOMAIN: codelion.satpal.cloud
+          DOMAIN: codelion.satpal.io
         run: |
           node --input-type=module <<'POLICY'
           // No checkout, artifacts, package installs or PR code in this job.
